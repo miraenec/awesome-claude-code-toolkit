@@ -2,111 +2,153 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 
-ticker = "TQQQ"
-initial = 10_000_000
+INITIAL = 10_000_000
 START = "2010-02-09"
 END = "2026-05-16"
 
 
-def generate_tqqq_prices(start, end, seed=42):
-    """
-    Synthetic TQQQ prices approximating actual history when network is unavailable.
-    TQQQ is 3x leveraged Nasdaq-100; parameters calibrated to historical returns.
-    Annualised drift ~35%, vol ~65% (post-leverage decay accounted for).
-    Key regime shocks (2010 flash crash, 2015 correction, 2018 Q4, COVID 2020,
-    2022 bear, 2023-24 recovery) are modelled as discrete multipliers.
-    """
+def generate_synthetic(start, end, seed=42):
     rng = np.random.default_rng(seed)
     dates = pd.bdate_range(start, end)
     n = len(dates)
 
-    # Daily log-return parameters (drift adjusted for leverage decay)
-    mu = 0.35 / 252
-    sigma = 0.65 / np.sqrt(252)
+    mu_tqqq, sig_tqqq = 0.35 / 252, 0.65 / np.sqrt(252)
+    mu_tmf,  sig_tmf  = 0.06 / 252, 0.50 / np.sqrt(252)
 
-    log_returns = rng.normal(mu, sigma, n)
+    cov = [
+        [sig_tqqq**2,               -0.50 * sig_tqqq * sig_tmf],
+        [-0.50 * sig_tqqq * sig_tmf, sig_tmf**2],
+    ]
+    raw = rng.multivariate_normal([mu_tqqq, mu_tmf], cov, n)
+    lr_t, lr_m = raw[:, 0], raw[:, 1]
 
-    # Regime shocks applied at approximate historical dates
-    shocks = {
-        "2010-05-06": 0.85,   # Flash crash
-        "2011-08-08": 0.82,   # US credit downgrade
-        "2015-08-24": 0.78,   # China devaluation
-        "2018-12-24": 0.75,   # Q4 sell-off trough
-        "2020-02-20": 0.55,   # COVID crash start → trough ~Mar 18
-        "2020-04-01": 1.60,   # Recovery rally
-        "2022-01-03": 0.70,   # 2022 rate-hike bear
-        "2022-06-16": 0.60,   # Bear continuation
-        "2023-01-03": 1.50,   # Recovery start
-        "2024-01-02": 1.30,   # AI/tech rally
+    date_idx = {str(d.date()): i for i, d in enumerate(dates)}
+
+    # (tqqq_factor, tmf_factor) at key historical dates
+    events = {
+        "2010-05-06": (0.85, 1.15),   # Flash crash
+        "2011-08-08": (0.82, 1.20),   # US downgrade / flight to safety
+        "2015-08-24": (0.78, 1.10),   # China shock
+        "2018-12-24": (0.75, 1.15),   # Q4 sell-off
+        "2020-02-20": (0.55, 1.30),   # COVID crash
+        "2020-04-01": (1.60, 0.85),   # COVID recovery rally
+        "2022-01-03": (0.70, 0.65),   # Fed rate hike regime begins
+        "2022-06-16": (0.60, 0.55),   # Aggressive Fed hikes: both assets fall
+        "2023-01-03": (1.50, 1.20),   # Pivot hopes
+        "2024-01-02": (1.30, 0.90),   # AI rally / higher-for-longer
     }
-    date_index = {str(d.date()): i for i, d in enumerate(dates)}
-    for date_str, factor in shocks.items():
-        idx = date_index.get(date_str)
+    for date_str, (tf, mf) in events.items():
+        idx = date_idx.get(date_str)
         if idx is not None:
-            log_returns[idx] += np.log(factor)
+            lr_t[idx] += np.log(tf)
+            lr_m[idx] += np.log(mf)
 
-    # Starting price ~$1.35 (TQQQ split-adjusted Feb 2010)
-    prices = 1.35 * np.exp(np.cumsum(log_returns))
-    return pd.DataFrame({"Close": prices}, index=dates)
+    tqqq = 1.35  * np.exp(np.cumsum(lr_t))
+    tmf  = 14.00 * np.exp(np.cumsum(lr_m))
+    return pd.DataFrame({"TQQQ": tqqq, "TMF": tmf}, index=dates)
 
 
-# ── Data acquisition ──────────────────────────────────────────────────────────
-print(f"Downloading {ticker} ({START} → {END})…")
+# ── Data ─────────────────────────────────────────────────────────────────────
+print(f"Downloading TQQQ + TMF ({START} → {END})…")
 try:
-    raw = yf.download(ticker, start=START, end=END, auto_adjust=True, progress=False)
-    if raw.empty or "Close" not in raw.columns:
-        raise ValueError("Empty download")
-    df = raw[["Close"]].copy()
-    print("  Downloaded from Yahoo Finance.")
+    raw = yf.download(["TQQQ", "TMF"], start=START, end=END,
+                      auto_adjust=True, progress=False)
+    if raw.empty:
+        raise ValueError("empty")
+    df = raw["Close"][["TQQQ", "TMF"]].dropna()
+    print("  Yahoo Finance 실데이터 사용.")
 except Exception as e:
-    print(f"  Network unavailable ({e}); using synthetic TQQQ data.")
-    df = generate_tqqq_prices(START, END)
-
-df["MA50"]  = df["Close"].rolling(50).mean()
-df["MA200"] = df["Close"].rolling(200).mean()
+    print(f"  네트워크 차단 ({e}). 합성 데이터 사용.")
+    df = generate_synthetic(START, END)
 
 
-# ── Back-test engine ──────────────────────────────────────────────────────────
-def backtest(ma_col):
-    cash = float(initial)
-    shares = 0.0
-    invested = False
-    trades = []
+# ── Strategies ────────────────────────────────────────────────────────────────
 
-    for date, row in df.dropna(subset=[ma_col]).iterrows():
-        price = float(row["Close"])
-        ma    = float(row[ma_col])
-
-        if not invested and price > ma:          # 돌파 → 전량 매수
-            shares = cash / price
-            cash = 0.0
-            invested = True
-            trades.append(("BUY",  date, price))
-
-        elif invested and price < ma:            # 이탈 → 전량 매도
-            cash = shares * price
-            shares = 0.0
-            invested = False
-            trades.append(("SELL", date, price))
-
-    last_price = float(df["Close"].iloc[-1])
-    final_value = cash + shares * last_price
-    return round(final_value), trades, last_price
+def s_hold(df):
+    shares = INITIAL / df["TQQQ"].iloc[0]
+    return round(shares * df["TQQQ"].iloc[-1]), 1
 
 
-# ── Results ───────────────────────────────────────────────────────────────────
-ma50_result,  trades50,  last = backtest("MA50")
-ma200_result, trades200, _    = backtest("MA200")
+def s_ma(df, window):
+    ma = df["TQQQ"].rolling(window).mean()
+    cash, shares, invested, trades = float(INITIAL), 0.0, False, 0
+    for i in range(window, len(df)):
+        p, m = df["TQQQ"].iloc[i], ma.iloc[i]
+        if not invested and p > m:
+            shares = cash / p; cash = 0.0; invested = True; trades += 1
+        elif invested and p < m:
+            cash = shares * p; shares = 0.0; invested = False; trades += 1
+    return round(cash + shares * df["TQQQ"].iloc[-1]), trades
 
-hold_result = round(initial / float(df["Close"].iloc[0]) * last)
+
+def s_hfea(df, tqqq_w=0.55, rebal_days=63):
+    """TQQQ 55% + TMF 45%, 분기 리밸런싱"""
+    st = INITIAL * tqqq_w    / df["TQQQ"].iloc[0]
+    sm = INITIAL * (1-tqqq_w) / df["TMF"].iloc[0]
+    trades, counter = 0, 0
+    for i in range(1, len(df)):
+        pt, pm = df["TQQQ"].iloc[i], df["TMF"].iloc[i]
+        counter += 1
+        if counter >= rebal_days:
+            total = st * pt + sm * pm
+            st = total * tqqq_w    / pt
+            sm = total * (1-tqqq_w) / pm
+            counter = 0; trades += 1
+    final = st * df["TQQQ"].iloc[-1] + sm * df["TMF"].iloc[-1]
+    return round(final), trades
+
+
+def s_vol_target(df, target_vol=0.40, rebal_thresh=0.05):
+    """20일 실현변동성 기반 비중 조절 (현금 비중으로 완충)"""
+    rets = df["TQQQ"].pct_change()
+    realized = rets.rolling(20).std() * np.sqrt(252)
+    cash, shares, trades = float(INITIAL), 0.0, 0
+    for i in range(20, len(df)):
+        rv = realized.iloc[i]
+        if pd.isna(rv) or rv == 0:
+            continue
+        pt = df["TQQQ"].iloc[i]
+        weight = min(1.0, target_vol / rv)
+        total = cash + shares * pt
+        target = total * weight
+        if abs(target - shares * pt) > total * rebal_thresh:
+            delta = (target - shares * pt) / pt
+            shares += delta; cash -= delta * pt; trades += 1
+    return round(cash + shares * df["TQQQ"].iloc[-1]), trades
+
+
+def s_dca(df):
+    """초기자금을 월별로 균등 분할 매수 후 보유"""
+    months = pd.date_range(df.index[0], df.index[-1], freq="MS")
+    tranche = INITIAL / len(months)
+    cash, shares = float(INITIAL), 0.0
+    invested = set()
+    for date in df.index:
+        ym = (date.year, date.month)
+        if ym not in invested:
+            buy = min(tranche, cash)
+            shares += buy / df["TQQQ"].loc[date]
+            cash   -= buy
+            invested.add(ym)
+    return round(cash + shares * df["TQQQ"].iloc[-1]), len(invested)
+
+
+# ── Run ───────────────────────────────────────────────────────────────────────
+results = [
+    ("매수 후 보유",       *s_hold(df)),
+    ("50일선 전략",        *s_ma(df, 50)),
+    ("200일선 전략",       *s_ma(df, 200)),
+    ("HFEA (55/45 분기)",  *s_hfea(df)),
+    ("변동성 조절 (40%)",  *s_vol_target(df, 0.40)),
+    ("DCA (월 분할)",      *s_dca(df)),
+]
 
 print()
-print("=" * 50)
-print(f"  티커:          {ticker}")
-print(f"  기간:          {START} ~ {END}")
-print(f"  초기 자금:     {initial:>18,} 원")
-print("=" * 50)
-print(f"  매수 후 보유:  {hold_result:>18,} 원   ({len(df)}일)")
-print(f"  50일선 전략:   {ma50_result:>18,} 원   ({len(trades50)} 거래)")
-print(f"  200일선 전략:  {ma200_result:>18,} 원   ({len(trades200)} 거래)")
-print("=" * 50)
+print(f"{'전략':<22}  {'최종 금액':>18}  {'수익률':>8}  {'거래':>6}")
+print("─" * 64)
+for name, final, trades in results:
+    ret = (final / INITIAL - 1) * 100
+    mark = " ◀" if final == max(r[1] for r in results) else ""
+    print(f"{name:<22}  {final:>18,} 원  {ret:>7.1f}%  {trades:>5}회{mark}")
+print("─" * 64)
+print(f"  기간: {START} ~ {END}  |  초기: {INITIAL:,} 원")
